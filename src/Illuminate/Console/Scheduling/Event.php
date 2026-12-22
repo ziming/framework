@@ -9,6 +9,7 @@ use GuzzleHttp\Exception\TransferException;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Contracts\Mail\Mailer;
+use Illuminate\Foundation\CloudBootstrapper;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Reflector;
@@ -80,7 +81,7 @@ class Event
     public $onOneServer = false;
 
     /**
-     * The amount of time the mutex should be valid.
+     * The number of minutes the mutex should be valid.
      *
      * @var int
      */
@@ -250,9 +251,33 @@ class Event
      */
     protected function execute($container)
     {
-        return Process::fromShellCommandline(
-            $this->buildCommand(), base_path(), null, null, null
-        )->run();
+        $env = [];
+
+        if (laravel_cloud() && (int) ($_ENV['SHELL_VERBOSITY'] ?? $_SERVER['SHELL_VERBOSITY'] ?? getenv('SHELL_VERBOSITY')) < 0) {
+            $env['SHELL_VERBOSITY'] = false;
+        }
+
+        if (laravel_cloud() && $this->runInBackground && $this->output === $this->getDefaultOutput()) {
+            $env['__LARAVEL_CLOUD_LOG_OUTPUT'] = '1';
+        }
+
+        $process = Process::fromShellCommandline(
+            $this->buildCommand(), base_path(), $env, null, null
+        );
+
+        if (! laravel_cloud() || $this->runInBackground) {
+            return $process->run(fn () => true);
+        }
+
+        $socket = @stream_socket_client(CloudBootstrapper::socket(), timeout: 2) ?: STDOUT;
+
+        try {
+            return $process->run(fn ($type, $output) => @fwrite($socket, $output));
+        } finally {
+            if ($socket !== STDOUT) {
+                fclose($socket);
+            }
+        }
     }
 
     /**
@@ -658,6 +683,8 @@ class Event
 
     /**
      * Do not allow the event to overlap each other.
+     *
+     * The expiration time of the underlying cache lock may be specified in minutes.
      *
      * @param  int  $expiresAt
      * @return $this
